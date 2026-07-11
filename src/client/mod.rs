@@ -1920,10 +1920,30 @@ fn translate_content_mouse_input(
 
 impl ClientState {
     fn request_full_redraw(&mut self) {
-        self.blit_encoder = render_ansi::BlitEncoder::new();
         // #45: a full repaint is requested precisely when the sidebar model/view changed too (every
         // such event handler calls this). Drop the cached shell so the next compose rebuilds it —
         // otherwise a reused content frame would paint a stale sidebar over fresh model state.
+        //
+        // The blit diff baseline is deliberately KEPT: the terminal still shows exactly the last
+        // blitted frame, so diffing the rebuilt frame against it writes only the cells that
+        // actually changed. Resetting the encoder here forced a `2J` clear plus a full-screen
+        // rewrite per model change, which terminals without synchronized-output support
+        // (DEC 2026 — e.g. Termius, mosh) present as a blank flash; with agent spinners animating
+        // this ran several times a second. Paths that cannot trust the terminal contents use
+        // `request_scratch_redraw` instead.
+        self.shell_cache = None;
+        #[cfg(windows)]
+        {
+            self.pending_cursor_reveal = None;
+        }
+    }
+
+    /// Full repaint that also discards the blit diff baseline, forcing the next frame to clear
+    /// the screen and rewrite every cell. Only for paths where the terminal contents can no
+    /// longer be trusted to match the last blitted frame (explicit redraw keybinding,
+    /// `redraw_on_focus_gained` recovery).
+    fn request_scratch_redraw(&mut self) {
+        self.blit_encoder = render_ansi::BlitEncoder::new();
         self.shell_cache = None;
         #[cfg(windows)]
         {
@@ -5070,7 +5090,7 @@ async fn run_client_loop(
                         &events,
                         state.redraw_on_focus_gained,
                     ) {
-                        state.request_full_redraw();
+                        state.request_scratch_redraw();
                     }
                     if let (Some(compositor), Some(model)) =
                         (&mut state.compositor, &mut state.supervisor_model)
@@ -5290,7 +5310,7 @@ async fn run_client_loop(
                                 return Ok(());
                             }
                             ClientInputDispatch::Redraw => {
-                                state.request_full_redraw();
+                                state.request_scratch_redraw();
                                 render_cached_composited_frame(&mut state);
                                 continue;
                             }
@@ -5392,7 +5412,7 @@ async fn run_client_loop(
                     &raw_events,
                     state.redraw_on_focus_gained,
                 ) {
-                    state.request_full_redraw();
+                    state.request_scratch_redraw();
                 }
                 let msg = ClientMessage::InputEvents { events };
                 if let Err(e) = write_to_server(&mut write_stream, &msg) {
@@ -7123,18 +7143,35 @@ mod tests {
         );
     }
 
-    /// Counterpart locking the contrast: a genuine model change (`request_full_redraw`) DOES reset
-    /// the blit baseline, so the following frame is a full repaint. This is what a hover must NOT do.
+    /// A genuine model change (`request_full_redraw`) rebuilds the shell but KEEPS the blit
+    /// baseline: the terminal still shows the last blitted frame, so the next frame must be a
+    /// diff, never a `2J` clear + full rewrite (which flashes on terminals without synchronized
+    /// output support).
     #[test]
-    fn request_full_redraw_resets_blit_baseline() {
+    fn request_full_redraw_keeps_blit_baseline() {
         let model = supervisor::ClientSupervisorModel::new("local");
         let mut state = test_client_state_with_model(model);
 
         let next_is_full = next_encode_is_full_after(&mut state, |s| s.request_full_redraw());
 
         assert!(
+            !next_is_full,
+            "request_full_redraw must keep the blit baseline so the next frame is a diff"
+        );
+    }
+
+    /// Counterpart locking the contrast: recovery paths (`request_scratch_redraw`) DO reset the
+    /// blit baseline, so the following frame is a full clear + repaint.
+    #[test]
+    fn request_scratch_redraw_resets_blit_baseline() {
+        let model = supervisor::ClientSupervisorModel::new("local");
+        let mut state = test_client_state_with_model(model);
+
+        let next_is_full = next_encode_is_full_after(&mut state, |s| s.request_scratch_redraw());
+
+        assert!(
             next_is_full,
-            "request_full_redraw must reset the blit baseline so the next frame is a full repaint"
+            "request_scratch_redraw must reset the blit baseline so the next frame is a full repaint"
         );
     }
 
